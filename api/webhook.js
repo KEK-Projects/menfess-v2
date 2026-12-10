@@ -116,13 +116,37 @@ function generateRandomAlias() {
 
 // 5. Konstanta TTL Redis
 const TTL_CACHE_24H = 86400; // 24 jam
+const TTL_UI_24H = 86400; // 24 jam untuk pesan sistem sementara
 const TTL_ROUTE_7D = 604800; // 7 hari
 const TTL_RATE_LIMIT = 60; // 60 detik
 
-// 6. Helper Cache-Aside & Self-Healing
+// 6. Helper Clean UI (Auto-replace pesan welcome/error sementara via Redis, 0 beban DB)
+async function replyClean(ctx, userEnc, text, extra = {}) {
+  const uiKey = `ui:${userEnc}`;
+  const [prevMsgId, sentMsg] = await Promise.all([
+    redis.get(uiKey).catch(() => null),
+    ctx.reply(text, { parse_mode: "HTML", ...extra }),
+  ]);
+
+  const cleanupTasks = [
+    redis.set(uiKey, sentMsg.message_id, { ex: TTL_UI_24H }).catch(() => {}),
+  ];
+
+  const parsedPrevId = Number(prevMsgId);
+  if (Number.isInteger(parsedPrevId) && parsedPrevId > 0) {
+    cleanupTasks.push(
+      ctx.api.deleteMessage(ctx.chat.id, parsedPrevId).catch(() => {})
+    );
+  }
+
+  await Promise.all(cleanupTasks);
+  return sentMsg;
+}
+
+// 7. Helper Cache-Aside & Self-Healing
 async function getMenfess(menfessId) {
   const cacheKey = `m:${menfessId}`;
-  const cached = await redis.get(cacheKey);
+  const cached = await redis.get(cacheKey).catch(() => null);
   if (cached) {
     return typeof cached === "string" ? JSON.parse(cached) : cached;
   }
@@ -136,13 +160,13 @@ async function getMenfess(menfessId) {
   if (error) throw error;
   if (!data) return null;
 
-  await redis.set(cacheKey, data, { ex: TTL_CACHE_24H });
+  await redis.set(cacheKey, data, { ex: TTL_CACHE_24H }).catch(() => {});
   return data;
 }
 
 async function getTicket(ticketId) {
   const cacheKey = `t:${ticketId}`;
-  const cached = await redis.get(cacheKey);
+  const cached = await redis.get(cacheKey).catch(() => null);
   if (cached) {
     return typeof cached === "string" ? JSON.parse(cached) : cached;
   }
@@ -158,32 +182,42 @@ async function getTicket(ticketId) {
   if (error) throw error;
   if (!data) return null;
 
-  await redis.set(cacheKey, data, { ex: TTL_CACHE_24H });
+  await redis.set(cacheKey, data, { ex: TTL_CACHE_24H }).catch(() => {});
   return data;
 }
 
-// 7. Global Error Handler
+// 8. Global Error Handler
 bot.catch((err) => {
   console.error("Unhandled Grammy error:", err.error || err);
 });
 
-// 8. Early Drop Middleware (Hanya proses private chat dengan teks atau callback data)
+// 9. Early Drop Middleware (Hanya proses private chat dengan user valid, teks, atau callback data)
 bot.use(async (ctx, next) => {
   if (ctx.chat?.type !== "private") return;
+  if (!ctx.from?.id) return;
   if (!ctx.message?.text && !ctx.callbackQuery?.data) return;
   await next();
 });
 
-// 9. Command /start & Deep Link Balasan Privat (/start r_<menfess_id>)
+// 10. Command /start & Deep Link Balasan Privat (/start r_<menfess_id>)
 bot.command("start", async (ctx) => {
   const payload = ctx.match?.trim();
+  const userEnc = encryptId(ctx.from.id);
+
+  // Hapus pesan /start milik user secara paralel agar chat tetap bersih
+  const deleteStartPromise = ctx.deleteMessage().catch(() => {});
 
   if (!payload || !payload.startsWith("r_")) {
-    await ctx.reply(
-      "👋 <b>Menfess Bot</b>\n" +
-        "Kirim teks (10–3.500 karakter) untuk mengirim menfess anonim ke channel.",
-      { parse_mode: "HTML" }
-    );
+    await Promise.all([
+      deleteStartPromise,
+      replyClean(
+        ctx,
+        userEnc,
+        "✨ <b>Hai! Selamat datang di Menfess Bot</b>\n\n" +
+          "Mau curhat, titip salam, atau cerita sesuatu secara anonim? Langsung aja ketik dan kirim pesanmu di sini (10–3.500 karakter), nanti langsung diteruskan ke channel tanpa identitasmu ketahuan.\n\n" +
+          "<i>Tips: Untuk membalas menfess orang lain secara privat, cukup klik tombol <b>Balas Anonim</b> yang ada di channel ya.</i>"
+      ).catch(() => {}),
+    ]);
     return;
   }
 
@@ -194,29 +228,44 @@ bot.command("start", async (ctx) => {
     menfessId <= 0 ||
     String(menfessId) !== rawId
   ) {
-    await ctx.reply("❌ Tautan menfess tidak valid.", { parse_mode: "HTML" });
+    await Promise.all([
+      deleteStartPromise,
+      replyClean(ctx, userEnc, "❌ Tautan menfess tidak valid.").catch(() => {}),
+    ]);
     return;
   }
 
   try {
     const menfess = await getMenfess(menfessId);
     if (!menfess) {
-      await ctx.reply("❌ Menfess tidak ditemukan.", { parse_mode: "HTML" });
+      await Promise.all([
+        deleteStartPromise,
+        replyClean(ctx, userEnc, "❌ Menfess tidak ditemukan.").catch(() => {}),
+      ]);
       return;
     }
 
     if (menfess.status !== "ACTIVE") {
-      await ctx.reply("🔒 Balasan privat untuk menfess ini sudah ditutup.", {
-        parse_mode: "HTML",
-      });
+      await Promise.all([
+        deleteStartPromise,
+        replyClean(
+          ctx,
+          userEnc,
+          "🔒 Balasan privat untuk menfess ini sudah ditutup."
+        ).catch(() => {}),
+      ]);
       return;
     }
 
-    const replierEnc = encryptId(ctx.from.id);
-    if (replierEnc === menfess.sender_enc) {
-      await ctx.reply("⚠️ Tidak bisa membalas menfess milik sendiri.", {
-        parse_mode: "HTML",
-      });
+    if (userEnc === menfess.sender_enc) {
+      await Promise.all([
+        deleteStartPromise,
+        replyClean(
+          ctx,
+          userEnc,
+          "⚠️ Kamu tidak bisa membalas menfess milikmu sendiri."
+        ).catch(() => {}),
+      ]);
       return;
     }
 
@@ -227,7 +276,7 @@ bot.command("start", async (ctx) => {
         p_ticket_id: `T${menfessId}-${crypto.randomBytes(3).toString("hex")}`,
         p_menfess_id: menfessId,
         p_sender_enc: menfess.sender_enc,
-        p_replier_enc: replierEnc,
+        p_replier_enc: userEnc,
         p_alias_name: generateRandomAlias(),
       }
     );
@@ -239,18 +288,26 @@ bot.command("start", async (ctx) => {
     }
 
     if (ticket.is_blocked) {
-      await ctx.reply("🚫 Kamu diblokir dari percakapan menfess ini.", {
-        parse_mode: "HTML",
-      });
+      await Promise.all([
+        deleteStartPromise,
+        replyClean(
+          ctx,
+          userEnc,
+          "🚫 Kamu telah diblokir dari percakapan menfess ini."
+        ).catch(() => {}),
+      ]);
       return;
     }
 
     const safeAlias = escapeHtml(ticket.alias_name);
-    const promptMsg = await ctx.reply(
-      `💬 <b>Balas #M${menfessId}</b> · Alias: <b>${safeAlias}</b>\n` +
-        `<i>Reply pesan ini untuk mengirim pesan anonim.</i>`,
-      { parse_mode: "HTML" }
-    );
+    const [, promptMsg] = await Promise.all([
+      deleteStartPromise,
+      ctx.reply(
+        `💬 <b>Balas #M${menfessId}</b> · Alias: <b>${safeAlias}</b>\n` +
+          `<i>Reply pesan ini untuk mengirim pesan anonim.</i>`,
+        { parse_mode: "HTML" }
+      ),
+    ]);
 
     const pipe = redis.pipeline();
     pipe.set(`t:${ticket.ticket_id}`, ticket, { ex: TTL_CACHE_24H });
@@ -260,13 +317,18 @@ bot.command("start", async (ctx) => {
     await pipe.exec();
   } catch (err) {
     console.error("Error /start deep link:", err);
-    await ctx.reply("⚠️ Gagal membuka sesi balasan. Coba lagi nanti.", {
-      parse_mode: "HTML",
-    });
+    await Promise.all([
+      deleteStartPromise,
+      replyClean(
+        ctx,
+        userEnc,
+        "⚠️ Gagal membuka sesi balasan. Coba lagi nanti."
+      ).catch(() => {}),
+    ]);
   }
 });
 
-// 10. Handler Callback Query (Tutup Balasan Privat & Blokir Penanya)
+// 11. Handler Callback Query (Tutup Balasan Privat & Blokir Penanya)
 bot.on("callback_query:data", async (ctx) => {
   const data = ctx.callbackQuery.data;
   const userEnc = encryptId(ctx.from.id);
@@ -317,7 +379,9 @@ bot.on("callback_query:data", async (ctx) => {
           .from("menfess")
           .update({ status: "CLOSED" })
           .eq("id", menfessId),
-        redis.set(`m:${menfessId}`, updatedMenfess, { ex: TTL_CACHE_24H }),
+        redis
+          .set(`m:${menfessId}`, updatedMenfess, { ex: TTL_CACHE_24H })
+          .catch(() => {}),
       ]);
 
       if (dbRes.error) throw dbRes.error;
@@ -332,7 +396,6 @@ bot.on("callback_query:data", async (ctx) => {
           .catch(() => {}),
       ];
 
-      // Hapus inline button pada pesan di Channel
       if (menfess.channel_msg_id) {
         uiTasks.push(
           ctx.api
@@ -386,7 +449,9 @@ bot.on("callback_query:data", async (ctx) => {
           .from("tickets")
           .update({ is_blocked: true })
           .eq("ticket_id", ticketId),
-        redis.set(`t:${ticketId}`, updatedTicket, { ex: TTL_CACHE_24H }),
+        redis
+          .set(`t:${ticketId}`, updatedTicket, { ex: TTL_CACHE_24H })
+          .catch(() => {}),
       ]);
 
       if (dbRes.error) throw dbRes.error;
@@ -417,8 +482,11 @@ bot.on("message:text", async (ctx) => {
   const rawText = ctx.message.text.trim();
   const userEnc = encryptId(ctx.from.id);
 
-  // Abaikan perintah selain /start tanpa membalas spam
-  if (rawText.startsWith("/")) return;
+  // Hapus command tak dikenal agar room chat tetap bersih
+  if (rawText.startsWith("/")) {
+    await ctx.deleteMessage().catch(() => {});
+    return;
+  }
 
   // A. Jalur Balasan Privat (Native Reply) — 0 Write ke PostgreSQL
   if (ctx.message.reply_to_message) {
@@ -427,38 +495,45 @@ bot.on("message:text", async (ctx) => {
     try {
       const ticketId = await redis.get(`route:${repliedMsgId}`);
       if (!ticketId) {
-        await ctx.reply(
-          "⚠️ Sesi balasan kedaluwarsa. Klik ulang <b>Balas Anonim</b> di channel.",
-          { parse_mode: "HTML" }
-        );
+        await replyClean(
+          ctx,
+          userEnc,
+          "⚠️ Sesi balasan kedaluwarsa. Klik ulang <b>Balas Anonim</b> di channel."
+        ).catch(() => {});
         return;
       }
 
       if (rawText.length === 0 || rawText.length > 3500) {
-        await ctx.reply("⚠️ Panjang balasan harus 1–3.500 karakter.", {
-          parse_mode: "HTML",
-        });
+        await replyClean(
+          ctx,
+          userEnc,
+          "⚠️ Panjang balasan harus 1–3.500 karakter."
+        ).catch(() => {});
         return;
       }
 
       const ticket = await getTicket(ticketId);
       if (!ticket) {
-        await ctx.reply("❌ Tiket tidak ditemukan.", { parse_mode: "HTML" });
+        await replyClean(ctx, userEnc, "❌ Tiket tidak ditemukan.").catch(
+          () => {}
+        );
         return;
       }
 
       if (ticket.is_blocked) {
-        await ctx.reply("🚫 Percakapan ini telah diblokir.", {
-          parse_mode: "HTML",
-        });
+        await replyClean(ctx, userEnc, "🚫 Percakapan ini telah diblokir.").catch(
+          () => {}
+        );
         return;
       }
 
       const menfess = await getMenfess(ticket.menfess_id);
       if (!menfess || menfess.status !== "ACTIVE") {
-        await ctx.reply("🔒 Balasan privat untuk menfess ini sudah ditutup.", {
-          parse_mode: "HTML",
-        });
+        await replyClean(
+          ctx,
+          userEnc,
+          "🔒 Balasan privat untuk menfess ini sudah ditutup."
+        ).catch(() => {});
         return;
       }
 
@@ -466,9 +541,11 @@ bot.on("message:text", async (ctx) => {
       const isFromSender = userEnc === ticket.sender_enc;
 
       if (!isFromReplier && !isFromSender) {
-        await ctx.reply("❌ Kamu bukan bagian dari percakapan ini.", {
-          parse_mode: "HTML",
-        });
+        await replyClean(
+          ctx,
+          userEnc,
+          "❌ Kamu bukan bagian dari percakapan ini."
+        ).catch(() => {});
         return;
       }
 
@@ -508,25 +585,30 @@ bot.on("message:text", async (ctx) => {
       ]);
     } catch (err) {
       console.error("Error forwarding private reply:", err);
-      await ctx.reply("⚠️ Gagal mengirim balasan.", { parse_mode: "HTML" });
+      await replyClean(ctx, userEnc, "⚠️ Gagal mengirim balasan.").catch(
+        () => {}
+      );
     }
     return;
   }
 
   // B. Jalur Pengiriman Menfess Baru (Single-Shot + Rollback Aman)
   if (rawText.length < 10 || rawText.length > 3500) {
-    await ctx.reply("⚠️ Panjang menfess harus <b>10–3.500 karakter</b>.", {
-      parse_mode: "HTML",
-    });
+    await replyClean(
+      ctx,
+      userEnc,
+      "⚠️ Panjang menfess harus <b>10–3.500 karakter</b>."
+    ).catch(() => {});
     return;
   }
 
   const safeBody = escapeHtml(rawText);
   if (safeBody.length > 3850) {
-    await ctx.reply(
-      "⚠️ Pesan terlalu panjang karena banyak karakter khusus.",
-      { parse_mode: "HTML" }
-    );
+    await replyClean(
+      ctx,
+      userEnc,
+      "⚠️ Pesan terlalu panjang karena banyak karakter khusus."
+    ).catch(() => {});
     return;
   }
 
@@ -542,9 +624,11 @@ bot.on("message:text", async (ctx) => {
     });
 
     if (!acquired) {
-      await ctx.reply("⏳ Tunggu <b>60 detik</b> sebelum mengirim lagi.", {
-        parse_mode: "HTML",
-      });
+      await replyClean(
+        ctx,
+        userEnc,
+        "⏳ Tunggu <b>60 detik</b> sebelum mengirim menfess lagi."
+      ).catch(() => {});
       return;
     }
 
@@ -591,15 +675,15 @@ bot.on("message:text", async (ctx) => {
 
     await Promise.allSettled(rollbackTasks);
 
-    await ctx
-      .reply("❌ Gagal mengirim menfess ke channel. Kuota dikembalikan.", {
-        parse_mode: "HTML",
-      })
-      .catch(() => {});
+    await replyClean(
+      ctx,
+      userEnc,
+      "❌ Gagal mengirim menfess ke channel. Kuota dikembalikan."
+    ).catch(() => {});
     return;
   }
 
-  // 3. Setelah post SUKSES tayang di channel, simpan channel_msg_id & kirim konfirmasi ringkas
+  // 3. Setelah post SUKSES tayang di channel, simpan channel_msg_id & kirim konfirmasi
   const finalMenfess = {
     ...draftMenfess,
     channel_msg_id: channelMsg.message_id,
@@ -616,7 +700,9 @@ bot.on("message:text", async (ctx) => {
         .from("menfess")
         .update({ channel_msg_id: channelMsg.message_id })
         .eq("id", draftMenfess.id),
-      redis.set(`m:${draftMenfess.id}`, finalMenfess, { ex: TTL_CACHE_24H }),
+      redis
+        .set(`m:${draftMenfess.id}`, finalMenfess, { ex: TTL_CACHE_24H })
+        .catch(() => {}),
       ctx.reply(`✅ <b>Menfess #M${draftMenfess.id}</b> berhasil diterbitkan.`, {
         parse_mode: "HTML",
         reply_markup: closeKeyboard,
