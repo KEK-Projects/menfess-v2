@@ -214,7 +214,7 @@ bot.command("start", async (ctx) => {
         ctx,
         userEnc,
         "✨ <b>Hai! Selamat datang di Menfess Bot</b>\n\n" +
-          "Mau curhat, titip salam, atau cerita sesuatu secara anonim? Langsung aja ketik dan kirim pesanmu di sini (10–3.500 karakter), nanti langsung diteruskan ke channel tanpa identitasmu ketahuan.\n\n" +
+          "Mau curhat atau cerita sesuatu secara anonim? Langsung aja ketik dan kirim disini, pesanmu akan di teruskan ke channel tanpa identitasmu ketahuan.\n\n" +
           "<i>Tips: Untuk membalas menfess orang lain secara privat, cukup klik tombol <b>Balas Anonim</b> yang ada di channel ya.</i>"
       ).catch(() => {}),
     ]);
