@@ -6,7 +6,7 @@ import {
   hashBody,
   hashUserId,
 } from './crypto.js';
-import { CONSUME_DRAFT_SCRIPT, RedisClient, draftKey, quotaKey } from './redis.js';
+import { CONSUME_DRAFT_SCRIPT, RedisClient, draftKey, panelKey, quotaKey } from './redis.js';
 import { SupabaseClient } from './supabase.js';
 import { TelegramClient } from './telegram.js';
 import {
@@ -33,6 +33,80 @@ import {
 } from './validation.js';
 
 let lastAdminAlertAt = 0;
+const panelCache = new Map();
+const userLocks = new Map();
+
+async function withUserLock(userHash, task) {
+  const previous = userLocks.get(userHash) || Promise.resolve();
+  let release;
+  const current = new Promise((resolve) => {
+    release = resolve;
+  });
+  const chained = previous.then(() => current);
+  userLocks.set(userHash, chained);
+  await previous.catch(() => {});
+  try {
+    return await task();
+  } finally {
+    release();
+    if (userLocks.get(userHash) === chained) userLocks.delete(userHash);
+  }
+}
+
+async function rememberPanel(ctx, userHash, chatId, messageId) {
+  if (!messageId) return;
+  panelCache.set(userHash, { chatId, messageId, expiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000 });
+  ctx.panelChatId = chatId;
+  ctx.panelMessageId = messageId;
+  ctx.panelUserHash = userHash;
+  await ctx.redis
+    .command('SET', panelKey(userHash), String(messageId), 'EX', 7 * 24 * 60 * 60)
+    .catch(() => {});
+}
+
+async function showPanel(ctx, chatId, userHash, text, keyboard, { moveToBottom = false } = {}) {
+  let panel = panelCache.get(userHash);
+  if (panel && panel.expiresAt < Date.now()) {
+    panelCache.delete(userHash);
+    panel = null;
+  }
+  if (!panel) {
+    const stored = await ctx.redis.command('GET', panelKey(userHash)).catch(() => null);
+    const messageId = Number(stored);
+    if (Number.isInteger(messageId) && messageId > 0) {
+      panel = { chatId, messageId, expiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000 };
+      panelCache.set(userHash, panel);
+    }
+  }
+
+  if (panel?.chatId === chatId && !moveToBottom) {
+    try {
+      await ctx.telegram.editMessage(chatId, panel.messageId, text, keyboard);
+      ctx.panelChatId = chatId;
+      ctx.panelMessageId = panel.messageId;
+      ctx.panelUserHash = userHash;
+      return panel.messageId;
+    } catch (error) {
+      if (!/message to edit not found|message can't be edited|message_id_invalid/i.test(error.message)) {
+        throw error;
+      }
+      panelCache.delete(userHash);
+      panel = null;
+    }
+  }
+
+  const sent = await ctx.telegram.sendMessage(chatId, text, keyboard);
+  if (panel?.chatId === chatId && panel.messageId !== sent.message_id) {
+    await ctx.telegram.deleteMessage(chatId, panel.messageId).catch(() => {});
+  }
+  await rememberPanel(ctx, userHash, chatId, sent.message_id);
+  return sent.message_id;
+}
+
+async function deletePrivateInput(ctx, message) {
+  if (!ctx.config.deletePrivateInputs || message.chat?.type !== 'private') return;
+  await ctx.telegram.deleteMessage(message.chat.id, message.message_id).catch(() => {});
+}
 
 function log(level, event, fields = {}) {
   const entry = { level, event, time: new Date().toISOString(), ...fields };
@@ -71,11 +145,23 @@ export async function handleUpdate(update) {
   const supabase = new SupabaseClient(config.supabaseUrl, config.supabaseKey);
   const ctx = { config, telegram, redis, supabase, updateId: update?.update_id };
 
-  try {
+  const actor = update?.callback_query?.from || update?.message?.from;
+  const actorChat = update?.callback_query?.message?.chat || update?.message?.chat;
+  const run = async () => {
     if (update?.callback_query) {
       await handleCallback(ctx, update.callback_query);
     } else if (update?.message) {
       await handleMessage(ctx, update.message);
+    }
+  };
+
+  try {
+    if (actor?.id && actorChat?.type === 'private') {
+      const userHash = hashUserId(actor.id, config.userHashSecret);
+      ctx.panelUserHash = userHash;
+      await withUserLock(userHash, run);
+    } else {
+      await run();
     }
   } catch (error) {
     log('error', 'update_failed', {
@@ -85,14 +171,16 @@ export async function handleUpdate(update) {
     });
     await notifyAdminError(ctx, error).catch(() => {});
     const chat = update?.message?.chat || update?.callback_query?.message?.chat;
-    if (chat?.type === 'private') {
-      await telegram
-        .sendMessage(
-          chat.id,
-          '⚠️ Maaf, ada gangguan sesaat. Coba lagi sebentar lagi ya.',
-          backKeyboard,
-        )
-        .catch(() => {});
+    if (chat?.type === 'private' && actor?.id) {
+      const userHash = ctx.panelUserHash || hashUserId(actor.id, config.userHashSecret);
+      await showPanel(
+        ctx,
+        chat.id,
+        userHash,
+        '⚠️ Lagi gangguan sebentar. Coba lagi ya.',
+        backKeyboard,
+        { moveToBottom: Boolean(update?.message) },
+      ).catch(() => {});
     }
   }
 }
@@ -125,15 +213,14 @@ async function handleMessage(ctx, message) {
   const command = commandOf(text);
   if (command && (!command.target || command.target === config.botUsername.toLowerCase())) {
     await handlePrivateCommand(ctx, message, command.name, text);
+    await deletePrivateInput(ctx, message);
     return;
   }
 
   if (!text) {
-    await telegram.sendMessage(
-      message.chat.id,
-      'Untuk saat ini menfes hanya mendukung teks. Tulis pesanmu dalam satu pesan teks ya.',
-      composeKeyboard,
-    );
+    const userHash = hashUserId(message.from.id, config.userHashSecret);
+    await showPanel(ctx, message.chat.id, userHash, '✍️ Kirim menfes dalam bentuk teks ya.', composeKeyboard, { moveToBottom: true });
+    await deletePrivateInput(ctx, message);
     return;
   }
 
@@ -172,28 +259,28 @@ async function handlePrivateCommand(ctx, message, command, fullText) {
   switch (command) {
     case 'start':
       if (['menfes', 'compose', 'buat'].includes(payload)) {
-        await telegram.sendMessage(chatId, composeText, composeKeyboard);
+        await showPanel(ctx, chatId, userHash, composeText, composeKeyboard, { moveToBottom: true });
       } else {
-        await telegram.sendMessage(chatId, mainMenuText, mainMenuKeyboard);
+        await showPanel(ctx, chatId, userHash, mainMenuText, mainMenuKeyboard, { moveToBottom: true });
       }
       return;
     case 'menfes':
     case 'buat':
-      await telegram.sendMessage(chatId, composeText, composeKeyboard);
+      await showPanel(ctx, chatId, userHash, composeText, composeKeyboard, { moveToBottom: true });
       return;
     case 'menu':
-      await telegram.sendMessage(chatId, mainMenuText, mainMenuKeyboard);
+      await showPanel(ctx, chatId, userHash, mainMenuText, mainMenuKeyboard, { moveToBottom: true });
       return;
     case 'aturan':
-      await telegram.sendMessage(chatId, rulesText, backKeyboard);
+      await showPanel(ctx, chatId, userHash, rulesText, backKeyboard, { moveToBottom: true });
       return;
     case 'bantuan':
     case 'help':
-      await telegram.sendMessage(chatId, helpText, backKeyboard);
+      await showPanel(ctx, chatId, userHash, helpText, backKeyboard, { moveToBottom: true });
       return;
     case 'batal':
       await redis.command('DEL', draftKey(userHash));
-      await telegram.sendMessage(chatId, 'Draft dibatalkan.\n\n' + mainMenuText, mainMenuKeyboard);
+      await showPanel(ctx, chatId, userHash, mainMenuText, mainMenuKeyboard, { moveToBottom: true });
       return;
     case 'terakhir':
     case 'mine':
@@ -208,23 +295,34 @@ async function handlePrivateCommand(ctx, message, command, fullText) {
       await handleAdminCommand(ctx, message, command, fullText);
       return;
     default:
-      await telegram.sendMessage(
+      await showPanel(
+        ctx,
         chatId,
-        'Perintah itu belum tersedia. Gunakan menu di bawah atau langsung ketik menfesmu.',
+        userHash,
+        'Perintah belum tersedia. Ketik menfesmu langsung atau pilih menu.',
         mainMenuKeyboard,
+        { moveToBottom: true },
       );
   }
 }
 
 async function saveDraft(ctx, message, rawText) {
-  const { config, telegram, redis } = ctx;
+  const { config, redis } = ctx;
+  const userHash = hashUserId(message.from.id, config.userHashSecret);
   const validation = validateMenfes(rawText, config);
   if (!validation.ok) {
-    await telegram.sendMessage(message.chat.id, `⚠️ ${escapeHtml(validation.error)}`, composeKeyboard);
+    await showPanel(
+      ctx,
+      message.chat.id,
+      userHash,
+      `⚠️ ${escapeHtml(validation.error)}`,
+      composeKeyboard,
+      { moveToBottom: true },
+    );
+    await deletePrivateInput(ctx, message);
     return;
   }
 
-  const userHash = hashUserId(message.from.id, config.userHashSecret);
   const draft = {
     id: createPublicId(),
     body: validation.text,
@@ -239,11 +337,15 @@ async function saveDraft(ctx, message, rawText) {
     config.draftTtlSeconds,
   );
 
-  await telegram.sendMessage(
+  await showPanel(
+    ctx,
     message.chat.id,
-    `📝 <b>Draft tersimpan.</b>\n\n<blockquote>${escapeHtml(truncate(draft.body, 500))}</blockquote>\n\nPilih kategori yang paling sesuai:`,
+    userHash,
+    `🏷️ <b>Pilih kategori</b>\n<blockquote>${escapeHtml(truncate(draft.body, 300))}</blockquote>`,
     categoryKeyboard(draft.id),
+    { moveToBottom: true },
   );
+  await deletePrivateInput(ctx, message);
 }
 
 async function getDraft(ctx, userHash, expectedId) {
@@ -281,6 +383,15 @@ async function handleCallback(ctx, callback) {
     await telegram.answerCallback(callback.id, 'Buka bot secara privat untuk melanjutkan.', true);
     return;
   }
+
+  panelCache.set(userHash, {
+    chatId,
+    messageId,
+    expiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000,
+  });
+  ctx.panelChatId = chatId;
+  ctx.panelMessageId = messageId;
+  ctx.panelUserHash = userHash;
 
   if (parts[0] === 'admin') {
     await handleAdminCallback(ctx, callback, parts);
@@ -323,7 +434,7 @@ async function handleCallback(ctx, callback) {
         telegram.editMessage(
           chatId,
           messageId,
-          `📝 <b>Pilih kategori baru.</b>\n\n<blockquote>${escapeHtml(truncate(draft.body, 500))}</blockquote>`,
+          `🏷️ <b>Pilih kategori</b>\n<blockquote>${escapeHtml(truncate(draft.body, 300))}</blockquote>`,
           categoryKeyboard(draft.id),
         ),
       ]);
@@ -338,7 +449,7 @@ async function handleCallback(ctx, callback) {
       telegram.editMessage(
         chatId,
         messageId,
-        `👀 <b>Pratinjau menfes</b>\n\n${formatMenfes(category, draft.body)}\n\nPastikan tidak ada data pribadi atau kata yang akan kamu sesali.`,
+        `👀 <b>Pratinjau</b>\n\n${formatMenfes(category, draft.body, config.botUsername)}`,
         previewKeyboard(category, draft.id),
       ),
     ]);
@@ -501,7 +612,7 @@ async function submitMenfes(ctx, callback, category, draftId, userHash) {
     await telegram.editMessage(
       chatId,
       messageId,
-      '⏳ <b>Menfesmu masuk antrean moderasi.</b>\n\nBiasanya ini berlaku untuk pengirim baru atau saat mode persetujuan aktif. Kamu akan menerima pemberitahuan setelah ditinjau.',
+      '⏳ <b>Masuk antrean moderasi.</b>\nKamu akan diberi tahu setelah ditinjau.',
       publishedKeyboard('', null, draft.id),
     );
     return;
@@ -529,7 +640,7 @@ async function publishMenfes(ctx, options) {
   try {
     channelMessage = await telegram.sendMessage(
       config.channelId,
-      formatMenfes(options.category, options.body),
+      formatMenfes(options.category, options.body, config.botUsername),
       channelKeyboard(config.botUsername, options.publicId),
     );
   } catch (error) {
@@ -564,7 +675,7 @@ async function publishMenfes(ctx, options) {
     await telegram.editMessage(
       options.userChatId,
       options.userMessageId,
-      '✅ <b>Menfesmu sudah terbit secara anonim.</b>',
+      '✅ <b>Menfesmu sudah terbit.</b>',
       publishedKeyboard(config.channelUsername, channelMessage.message_id, options.publicId),
     );
   }
@@ -579,7 +690,7 @@ async function notifyAdminPending(ctx, publicId, category, body) {
   }
   await telegram.sendMessage(
     config.adminChatId,
-    `🕵️ <b>Menfes menunggu moderasi</b>\nID: <code>${escapeHtml(publicId)}</code>\n\n${formatMenfes(category, body)}`,
+    `🕵️ <b>Menfes menunggu moderasi</b>\nID: <code>${escapeHtml(publicId)}</code>\n\n${formatMenfes(category, body, config.botUsername)}`,
     adminModerationKeyboard(publicId),
   );
 }
@@ -587,7 +698,7 @@ async function notifyAdminPending(ctx, publicId, category, body) {
 async function showMine(ctx, chatId, userHash, editMessageId = null) {
   const { telegram, supabase } = ctx;
   const query = new URLSearchParams({
-    select: 'public_id,category,body,status,telegram_message_id,created_at',
+    select: 'public_id,category,status,telegram_message_id,created_at',
     sender_hash: `eq.${userHash}`,
     order: 'created_at.desc',
     limit: '5',
@@ -596,13 +707,13 @@ async function showMine(ctx, chatId, userHash, editMessageId = null) {
   if (!Array.isArray(rows) || rows.length === 0) {
     const text = 'Kamu belum pernah mengirim menfes.';
     if (editMessageId) await telegram.editMessage(chatId, editMessageId, text, backKeyboard);
-    else await telegram.sendMessage(chatId, text, backKeyboard);
+    else await showPanel(ctx, chatId, userHash, text, backKeyboard, { moveToBottom: true });
     return;
   }
 
   const lines = rows.map((row, index) => {
     const category = CATEGORIES[row.category]?.label || row.category;
-    return `${index + 1}. ${statusLabel(row.status)} · ${category}\n<blockquote>${escapeHtml(truncate(row.body, 160))}</blockquote>`;
+    return `${index + 1}. ${statusLabel(row.status)} · ${category} · <code>${escapeHtml(row.public_id)}</code>`;
   });
   const keyboardRows = rows
     .filter((row) => ['published', 'pending', 'publishing'].includes(row.status))
@@ -612,13 +723,13 @@ async function showMine(ctx, chatId, userHash, editMessageId = null) {
         callback_data: `delete:${row.public_id}`,
       },
     ]);
-  keyboardRows.push([{ text: '⬅️ Menu Utama', callback_data: 'menu:home' }]);
+  keyboardRows.push([{ text: '⬅️ Menu', callback_data: 'menu:home' }]);
 
   const text = `🕘 <b>Menfes terakhirmu</b>\n\n${lines.join('\n\n')}`;
   if (editMessageId) {
     await telegram.editMessage(chatId, editMessageId, text, { inline_keyboard: keyboardRows });
   } else {
-    await telegram.sendMessage(chatId, text, { inline_keyboard: keyboardRows });
+    await showPanel(ctx, chatId, userHash, text, { inline_keyboard: keyboardRows }, { moveToBottom: true });
   }
 }
 
@@ -696,26 +807,33 @@ function isAdmin(ctx, userId) {
 
 async function handleAdminCommand(ctx, message, command, fullText) {
   const { config, telegram, supabase } = ctx;
+  const userHash = hashUserId(message.from.id, config.userHashSecret);
   if (!isAdmin(ctx, message.from.id)) {
-    await telegram.sendMessage(message.chat.id, 'Menu ini hanya untuk admin.', mainMenuKeyboard);
+    await showPanel(ctx, message.chat.id, userHash, 'Menu ini hanya untuk admin.', mainMenuKeyboard, { moveToBottom: true });
     return;
   }
 
   const arg = fullText.trim().split(/\s+/)[1] || '';
   if (command === 'admin') {
-    await telegram.sendMessage(
+    await showPanel(
+      ctx,
       message.chat.id,
+      userHash,
       `🛠️ <b>Panel Admin</b>\n\n/stats — statistik ringkas\n/pending — antrean moderasi\n/ban ID_MENFES — blokir pengirim\n/unban HASH_PENGIRIM — buka blokir\n/hide ID_MENFES — sembunyikan menfes`,
       mainMenuKeyboard,
+      { moveToBottom: true },
     );
     return;
   }
   if (command === 'stats') {
     const stats = await supabase.rpc('menfes_stats', {});
-    await telegram.sendMessage(
+    await showPanel(
+      ctx,
       message.chat.id,
+      userHash,
       `📊 <b>Statistik Menfes</b>\n\nHari ini: ${stats?.today ?? 0}\nMenunggu moderasi: ${stats?.pending ?? 0}\nTotal terbit: ${stats?.published ?? 0}\nTotal laporan: ${stats?.reports ?? 0}\nPengirim diblokir: ${stats?.banned ?? 0}`,
       mainMenuKeyboard,
+      { moveToBottom: true },
     );
     return;
   }
@@ -728,40 +846,46 @@ async function handleAdminCommand(ctx, message, command, fullText) {
     });
     const rows = await supabase.select('menfess', query.toString());
     if (!rows?.length) {
-      await telegram.sendMessage(message.chat.id, 'Tidak ada menfes yang menunggu moderasi.', mainMenuKeyboard);
+      await showPanel(ctx, message.chat.id, userHash, 'Tidak ada menfes yang menunggu moderasi.', mainMenuKeyboard, { moveToBottom: true });
       return;
     }
     for (const row of rows) {
       await telegram.sendMessage(
         message.chat.id,
-        `🕵️ <b>Menunggu moderasi</b>\nID: <code>${escapeHtml(row.public_id)}</code>\n\n${formatMenfes(row.category, row.body)}`,
+        `🕵️ <b>Menunggu moderasi</b>\nID: <code>${escapeHtml(row.public_id)}</code>\n\n${formatMenfes(row.category, row.body, config.botUsername)}`,
         adminModerationKeyboard(row.public_id),
       );
     }
     return;
   }
   if (!arg) {
-    await telegram.sendMessage(message.chat.id, `Format: /${command} ARGUMEN`, mainMenuKeyboard);
+    await showPanel(ctx, message.chat.id, userHash, `Format: /${command} ARGUMEN`, mainMenuKeyboard, { moveToBottom: true });
     return;
   }
   if (command === 'ban') {
     const result = await banByPublicId(ctx, arg);
-    await telegram.sendMessage(
+    await showPanel(
+      ctx,
       message.chat.id,
+      userHash,
       result?.ok
         ? `⛔ Pengirim diblokir. Hash untuk membuka blokir:\n<code>${escapeHtml(result.sender_hash)}</code>`
         : 'Menfes tidak ditemukan.',
       mainMenuKeyboard,
+      { moveToBottom: true },
     );
     return;
   }
   if (command === 'unban') {
     const result = await supabase.rpc('unban_sender', { p_sender_hash: arg });
     if (result?.ok) await setRedisBan(ctx, arg, false);
-    await telegram.sendMessage(
+    await showPanel(
+      ctx,
       message.chat.id,
+      userHash,
       result?.ok ? '✅ Blokir pengirim dibuka.' : 'Pengirim tidak ditemukan.',
       mainMenuKeyboard,
+      { moveToBottom: true },
     );
     return;
   }
@@ -773,10 +897,13 @@ async function handleAdminCommand(ctx, message, command, fullText) {
     if (result?.ok && result.telegram_chat_id && result.telegram_message_id) {
       await telegram.deleteMessage(result.telegram_chat_id, result.telegram_message_id).catch(() => {});
     }
-    await telegram.sendMessage(
+    await showPanel(
+      ctx,
       message.chat.id,
+      userHash,
       result?.ok ? '🙈 Menfes disembunyikan.' : 'Menfes tidak ditemukan atau statusnya tidak dapat diubah.',
       mainMenuKeyboard,
+      { moveToBottom: true },
     );
   }
 }
@@ -816,7 +943,8 @@ async function notifySender(ctx, encryptedChatId, text, keyboard = backKeyboard)
   if (!encryptedChatId) return;
   try {
     const chatId = decryptText(encryptedChatId, ctx.config.encryptionKey);
-    await ctx.telegram.sendMessage(chatId, text, keyboard);
+    const userHash = hashUserId(chatId, ctx.config.userHashSecret);
+    await showPanel(ctx, chatId, userHash, text, keyboard, { moveToBottom: true });
   } catch (error) {
     log('error', 'notify_sender_failed', { error: error.message });
   }
@@ -899,7 +1027,7 @@ async function handleAdminCallback(ctx, callback, parts) {
       await notifySender(
         ctx,
         result.encrypted_chat_id,
-        '✅ <b>Menfesmu sudah disetujui dan terbit secara anonim.</b>',
+        '✅ <b>Menfesmu sudah terbit.</b>',
         publishedKeyboard(config.channelUsername, channelMessage?.message_id, publicId),
       );
     } catch (error) {

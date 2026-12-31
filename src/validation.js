@@ -71,9 +71,13 @@ export function escapeHtml(value) {
     .replaceAll('"', '&quot;');
 }
 
-export function formatMenfes(categoryKey, body) {
+export function formatMenfes(categoryKey, body, botUsername) {
   const category = CATEGORIES[categoryKey] || CATEGORIES.lainnya;
-  return `${category.label} <b>${category.hashtag}</b>\n\n${escapeHtml(body)}\n\n<i>— anonim</i>`;
+  const username = String(botUsername || '').replace(/^@/, '');
+  const footer = username
+    ? `\n\n<blockquote><i>kirim menfess melalui @${escapeHtml(username)}</i></blockquote>`
+    : '';
+  return `${category.label} <b>${category.hashtag}</b>\n\n${escapeHtml(body)}${footer}`;
 }
 
 export function isCategory(value) {

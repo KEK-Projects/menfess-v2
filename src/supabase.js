@@ -1,3 +1,5 @@
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 export class SupabaseClient {
   constructor(url, key) {
     this.url = url;
@@ -16,15 +18,21 @@ export class SupabaseClient {
     return headers;
   }
 
-  async request(path, options = {}) {
+  async request(path, options = {}, attempt = 0) {
     let response;
     try {
       response = await fetch(`${this.url}${path}`, {
         ...options,
         headers: this.headers(options.headers),
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(4000),
       });
     } catch (error) {
+      // Semua RPC bot dirancang idempotent berdasarkan public_id/status,
+      // sehingga retry terbatas aman untuk gangguan jaringan sesaat.
+      if (attempt < 2) {
+        await sleep(150 * 2 ** attempt + Math.random() * 100);
+        return this.request(path, options, attempt + 1);
+      }
       throw new Error(`Supabase tidak dapat dihubungi: ${error.message}`);
     }
 
@@ -39,6 +47,10 @@ export class SupabaseClient {
     }
 
     if (!response.ok) {
+      if ((response.status === 429 || response.status >= 500) && attempt < 2) {
+        await sleep(150 * 2 ** attempt + Math.random() * 100);
+        return this.request(path, options, attempt + 1);
+      }
       const detail = typeof data === 'object' ? data?.message || data?.hint || data?.code : data;
       throw new Error(`Supabase gagal (${response.status}): ${detail || 'respons tidak valid'}`);
     }

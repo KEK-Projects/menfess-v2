@@ -62,6 +62,11 @@ export function getConfig() {
     allowLinks: boolean('ALLOW_LINKS', false),
     reportHideThreshold: integer('REPORT_HIDE_THRESHOLD', 3, 1, 100),
     deleteGroupCommands: boolean('DELETE_GROUP_COMMANDS', true),
+    deletePrivateInputs: boolean('DELETE_PRIVATE_INPUTS', true),
+    cronSecret: process.env.CRON_SECRET?.trim() || '',
+    bodyRetentionDays: integer('BODY_RETENTION_DAYS', 30, 1, 3650),
+    reportRetentionDays: integer('REPORT_RETENTION_DAYS', 90, 1, 3650),
+    recordRetentionDays: integer('RECORD_RETENTION_DAYS', 365, 30, 3650),
     blockedWords: (process.env.BLOCKED_WORDS || '')
       .split(',')
       .map((value) => value.trim().toLowerCase())

@@ -14,16 +14,24 @@ export class TelegramClient {
     this.baseUrl = `https://api.telegram.org/bot${token}`;
   }
 
-  async call(method, payload = {}, { retryRateLimit = true } = {}) {
+  async call(method, payload = {}, { attempt = 0 } = {}) {
+    // sendMessage tidak diulang pada error jaringan/5xx karena respons yang
+    // hilang dapat menyebabkan pesan terkirim dua kali. Edit, hapus, dan
+    // answer callback aman diulang.
+    const idempotent = ['editMessageText', 'deleteMessage', 'answerCallbackQuery'].includes(method);
     let response;
     try {
       response = await fetch(`${this.baseUrl}/${method}`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(6000),
+        signal: AbortSignal.timeout(5000),
       });
     } catch (error) {
+      if (idempotent && attempt < 2) {
+        await sleep(150 * 2 ** attempt + Math.random() * 100);
+        return this.call(method, payload, { attempt: attempt + 1 });
+      }
       throw new TelegramError(`Telegram tidak dapat dihubungi saat ${method}: ${error.message}`, 0);
     }
 
@@ -31,9 +39,13 @@ export class TelegramClient {
     if (response.ok && data?.ok) return data.result;
 
     const retryAfter = Number(data?.parameters?.retry_after || 0);
-    if (response.status === 429 && retryRateLimit && retryAfter > 0 && retryAfter <= 3) {
+    if (response.status === 429 && attempt < 2 && retryAfter > 0 && retryAfter <= 3) {
       await sleep(retryAfter * 1000);
-      return this.call(method, payload, { retryRateLimit: false });
+      return this.call(method, payload, { attempt: attempt + 1 });
+    }
+    if (idempotent && response.status >= 500 && attempt < 2) {
+      await sleep(150 * 2 ** attempt + Math.random() * 100);
+      return this.call(method, payload, { attempt: attempt + 1 });
     }
 
     throw new TelegramError(

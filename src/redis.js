@@ -1,10 +1,14 @@
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 export class RedisClient {
   constructor(url, token) {
     this.url = url;
     this.token = token;
   }
 
-  async request(path, body) {
+  async request(path, body, attempt = 0) {
+    const commandName = path === '/pipeline' ? 'PIPELINE' : String(body?.[0] || '').toUpperCase();
+    const idempotent = ['GET', 'SET', 'DEL', 'PING', 'PIPELINE'].includes(commandName);
     let response;
     try {
       response = await fetch(`${this.url}${path}`, {
@@ -14,14 +18,22 @@ export class RedisClient {
           'content-type': 'application/json',
         },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(3000),
+        signal: AbortSignal.timeout(2500),
       });
     } catch (error) {
+      if (idempotent && attempt < 2) {
+        await sleep(120 * 2 ** attempt + Math.random() * 80);
+        return this.request(path, body, attempt + 1);
+      }
       throw new Error(`Upstash Redis tidak dapat dihubungi: ${error.message}`);
     }
 
     const data = await response.json().catch(() => null);
     if (!response.ok) {
+      if (idempotent && (response.status === 429 || response.status >= 500) && attempt < 2) {
+        await sleep(120 * 2 ** attempt + Math.random() * 80);
+        return this.request(path, body, attempt + 1);
+      }
       throw new Error(`Upstash Redis gagal (${response.status}): ${data?.error || 'respons tidak valid'}`);
     }
     return data;
@@ -50,6 +62,7 @@ export class RedisClient {
 
 export const draftKey = (userHash) => `menfes:draft:${userHash}`;
 export const quotaKey = (userHash) => `menfes:quota:${userHash}`;
+export const panelKey = (userHash) => `menfes:panel:${userHash}`;
 
 // Satu round trip untuk mengambil draft, memeriksa kuota, memakai kuota,
 // dan menghapus draft. Ini mencegah klik ganda menerbitkan menfes dua kali.
