@@ -1,14 +1,1 @@
-{
-  "name": "telegram-menfess-serverless",
-  "version": "1.0.0",
-  "description": "Serverless Telegram Menfess Bot with Vercel, Upstash Redis, and Supabase",
-  "type": "module",
-  "engines": {
-    "node": ">=20.0.0"
-  },
-  "dependencies": {
-    "@supabase/supabase-js": "^2.45.0",
-    "@upstash/redis": "^1.34.0",
-    "grammy": "^1.31.0"
-  }
-}
+{"description":"Bot menfes Telegram anonim, hemat request, berbasis Vercel Functions, Supabase, dan Upstash Redis.","engines":{"node":">=20"},"name":"menfes-telegram-bot","private":true,"scripts":{"check":"node --check api/telegram.js && node --check api/health.js && node --test","channel:id":"node --env-file=.env.local scripts/get-channel-id.mjs","commands:set":"node --env-file=.env.local scripts/set-commands.mjs","pinned:send":"node --env-file=.env.local scripts/send-pinned-message.mjs","secrets:generate":"node scripts/generate-secrets.mjs","test":"node --test","webhook:delete":"node --env-file=.env.local scripts/delete-webhook.mjs","webhook:info":"node --env-file=.env.local scripts/webhook-info.mjs","webhook:set":"node --env-file=.env.local scripts/set-webhook.mjs"},"type":"module","version":"1.0.0"}
