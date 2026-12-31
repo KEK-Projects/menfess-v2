@@ -6,6 +6,8 @@
 -- dengan tipe kolom berbeda, pemeriksaan berikut menghentikan proses dengan
 -- pesan yang jelas sebelum terjadi error foreign key yang membingungkan.
 
+begin;
+
 do $$
 declare
   v_menfess_id_type text;
@@ -46,7 +48,7 @@ $$;
 
 create table if not exists public.senders (
   sender_hash text primary key,
-  encrypted_chat_id text not null,
+  encrypted_chat_id text,
   status text not null default 'active' check (status in ('active', 'banned')),
   approved_count integer not null default 0 check (approved_count >= 0),
   first_seen_at timestamptz not null default now(),
@@ -60,7 +62,7 @@ create table if not exists public.menfess (
   public_id text not null unique,
   sender_hash text not null references public.senders(sender_hash) on delete restrict,
   category text not null check (category in ('crush', 'curhat', 'tanya', 'seru', 'info', 'lainnya')),
-  body text not null check (char_length(body) between 1 and 3500),
+  body text check (char_length(body) between 1 and 3500),
   body_hash text not null,
   duplicate_day date not null,
   status text not null default 'pending'
@@ -79,6 +81,11 @@ create table if not exists public.reports (
   created_at timestamptz not null default now(),
   primary key (menfes_id, reporter_hash)
 );
+
+-- Migrasi aman untuk instalasi lama: body dan chat ID terenkripsi hanya
+-- disimpan selama masih dibutuhkan untuk moderasi/notifikasi.
+alter table public.senders alter column encrypted_chat_id drop not null;
+alter table public.menfess alter column body drop not null;
 
 create index if not exists menfess_sender_created_idx
   on public.menfess (sender_hash, created_at desc);
@@ -119,13 +126,22 @@ set search_path = public
 as $$
 declare
   v_sender public.senders%rowtype;
+  v_existing public.menfess%rowtype;
   v_decision text;
   v_status text;
 begin
   insert into public.senders (sender_hash, encrypted_chat_id)
-  values (p_sender_hash, p_encrypted_chat_id)
+  values (
+    p_sender_hash,
+    case when p_moderation_mode = 'direct' then null else p_encrypted_chat_id end
+  )
   on conflict (sender_hash) do update
-    set encrypted_chat_id = excluded.encrypted_chat_id,
+    set encrypted_chat_id = case
+          when p_moderation_mode = 'direct' then null
+          when p_moderation_mode = 'trusted'
+               and public.senders.approved_count >= p_trusted_after_approved then null
+          else excluded.encrypted_chat_id
+        end,
         last_seen_at = now();
 
   select * into v_sender
@@ -166,6 +182,24 @@ begin
     );
   exception
     when unique_violation then
+      select * into v_existing
+      from public.menfess
+      where public_id = p_public_id;
+
+      if found
+         and v_existing.sender_hash = p_sender_hash
+         and v_existing.body_hash = p_body_hash then
+        return jsonb_build_object(
+          'decision', case
+            when v_existing.status = 'pending' then 'approval'
+            when v_existing.status in ('publishing', 'published') then 'publish'
+            else 'duplicate'
+          end,
+          'status', v_existing.status,
+          'idempotent_replay', true
+        );
+      end if;
+
       return jsonb_build_object('decision', 'duplicate');
   end;
 
@@ -188,6 +222,7 @@ declare
 begin
   update public.menfess
   set status = 'published',
+      body = null,
       telegram_chat_id = p_telegram_chat_id,
       telegram_message_id = p_telegram_message_id,
       published_at = coalesce(published_at, now())
@@ -216,7 +251,7 @@ set search_path = public
 as $$
 begin
   update public.menfess
-  set status = 'failed'
+  set status = 'failed', body = null
   where public_id = p_public_id and status = 'publishing';
   return jsonb_build_object('ok', found);
 end;
@@ -245,7 +280,7 @@ begin
 
   if v_row.status in ('published', 'pending', 'publishing') then
     update public.menfess
-    set status = 'deleted', deleted_at = now()
+    set status = 'deleted', body = null, deleted_at = now()
     where id = v_row.id;
   end if;
 
@@ -302,7 +337,8 @@ begin
 
   update public.menfess
   set report_count = v_row.report_count,
-      status = case when v_should_hide then 'hidden' else status end
+      status = case when v_should_hide then 'hidden' else status end,
+      body = case when v_should_hide then null else body end
   where id = v_row.id;
 
   return jsonb_build_object(
@@ -355,7 +391,10 @@ begin
     return jsonb_build_object('ok', false, 'status', v_row.status);
   end if;
 
-  update public.menfess set status = v_new_status where id = v_row.id;
+  update public.menfess
+  set status = v_new_status,
+      body = case when v_new_status in ('rejected', 'hidden') then null else body end
+  where id = v_row.id;
 
   return jsonb_build_object(
     'ok', true,
@@ -393,7 +432,7 @@ begin
   where sender_hash = v_row.sender_hash;
 
   update public.menfess
-  set status = 'hidden'
+  set status = 'hidden', body = null
   where id = v_row.id and status in ('pending', 'publishing', 'published');
 
   return jsonb_build_object(
@@ -438,6 +477,88 @@ as $$
   from public.menfess;
 $$;
 
+create or replace function public.maintenance_cleanup(
+  p_body_retention_days integer default 30,
+  p_report_retention_days integer default 90,
+  p_record_retention_days integer default 365
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_recovered integer := 0;
+  v_expired_pending integer := 0;
+  v_bodies_cleared integer := 0;
+  v_reports_deleted integer := 0;
+  v_records_deleted integer := 0;
+  v_senders_deleted integer := 0;
+  v_chat_ids_cleared integer := 0;
+begin
+  -- Publikasi yang menggantung dikembalikan ke antrean agar admin dapat
+  -- meninjaunya lagi, bukan hilang selamanya karena timeout sesaat.
+  update public.menfess
+  set status = 'pending'
+  where status = 'publishing'
+    and created_at < now() - interval '15 minutes';
+  get diagnostics v_recovered = row_count;
+
+  update public.menfess
+  set status = 'rejected', body = null
+  where status = 'pending'
+    and created_at < now() - interval '7 days';
+  get diagnostics v_expired_pending = row_count;
+
+  update public.menfess
+  set body = null
+  where body is not null
+    and status in ('published', 'rejected', 'hidden', 'deleted', 'failed')
+    and created_at < now() - make_interval(days => p_body_retention_days);
+  get diagnostics v_bodies_cleared = row_count;
+
+  delete from public.reports
+  where created_at < now() - make_interval(days => p_report_retention_days);
+  get diagnostics v_reports_deleted = row_count;
+
+  delete from public.menfess
+  where status in ('published', 'rejected', 'hidden', 'deleted', 'failed')
+    and created_at < now() - make_interval(days => p_record_retention_days);
+  get diagnostics v_records_deleted = row_count;
+
+  update public.senders s
+  set encrypted_chat_id = null
+  where s.encrypted_chat_id is not null
+    and s.approved_count >= 3
+    and not exists (
+      select 1
+      from public.menfess m
+      where m.sender_hash = s.sender_hash
+        and m.status in ('pending', 'publishing')
+    );
+  get diagnostics v_chat_ids_cleared = row_count;
+
+  delete from public.senders s
+  where s.status = 'active'
+    and s.last_seen_at < now() - make_interval(days => p_record_retention_days)
+    and not exists (
+      select 1 from public.menfess m where m.sender_hash = s.sender_hash
+    );
+  get diagnostics v_senders_deleted = row_count;
+
+  return jsonb_build_object(
+    'ok', true,
+    'recovered_publishing', v_recovered,
+    'expired_pending', v_expired_pending,
+    'bodies_cleared', v_bodies_cleared,
+    'reports_deleted', v_reports_deleted,
+    'records_deleted', v_records_deleted,
+    'chat_ids_cleared', v_chat_ids_cleared,
+    'senders_deleted', v_senders_deleted
+  );
+end;
+$$;
+
 -- Fungsi hanya boleh dipanggil oleh server memakai service role.
 revoke execute on function public.create_menfes(text, text, text, text, text, text, text, integer) from public, anon, authenticated;
 revoke execute on function public.mark_menfes_published(text, bigint, bigint) from public, anon, authenticated;
@@ -448,6 +569,7 @@ revoke execute on function public.admin_transition_menfes(text, text) from publi
 revoke execute on function public.ban_sender_by_public_id(text) from public, anon, authenticated;
 revoke execute on function public.unban_sender(text) from public, anon, authenticated;
 revoke execute on function public.menfes_stats() from public, anon, authenticated;
+revoke execute on function public.maintenance_cleanup(integer, integer, integer) from public, anon, authenticated;
 
 grant execute on function public.create_menfes(text, text, text, text, text, text, text, integer) to service_role;
 grant execute on function public.mark_menfes_published(text, bigint, bigint) to service_role;
@@ -458,3 +580,6 @@ grant execute on function public.admin_transition_menfes(text, text) to service_
 grant execute on function public.ban_sender_by_public_id(text) to service_role;
 grant execute on function public.unban_sender(text) to service_role;
 grant execute on function public.menfes_stats() to service_role;
+grant execute on function public.maintenance_cleanup(integer, integer, integer) to service_role;
+
+commit;

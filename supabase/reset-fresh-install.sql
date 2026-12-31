@@ -14,6 +14,7 @@ drop function if exists public.admin_transition_menfes(text, text) cascade;
 drop function if exists public.ban_sender_by_public_id(text) cascade;
 drop function if exists public.unban_sender(text) cascade;
 drop function if exists public.menfes_stats() cascade;
+drop function if exists public.maintenance_cleanup(integer, integer, integer) cascade;
 
 drop table if exists public.reports cascade;
 drop table if exists public.menfess cascade;
