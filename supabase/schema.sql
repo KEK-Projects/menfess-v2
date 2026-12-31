@@ -1,6 +1,48 @@
 -- Skema Bot Menfes Telegram
 -- Jalankan seluruh berkas ini di Supabase SQL Editor.
 -- Bot hanya mengakses database dari server Vercel memakai secret/service-role key.
+-- Skema ini mengasumsikan tabel senders, menfess, dan reports belum ada
+-- atau sudah dibuat oleh berkas ini. Bila sebelumnya tabel dibuat manual
+-- dengan tipe kolom berbeda, pemeriksaan berikut menghentikan proses dengan
+-- pesan yang jelas sebelum terjadi error foreign key yang membingungkan.
+
+do $$
+declare
+  v_menfess_id_type text;
+  v_reports_menfes_id_type text;
+  v_senders_hash_type text;
+begin
+  select data_type into v_menfess_id_type
+  from information_schema.columns
+  where table_schema = 'public'
+    and table_name = 'menfess'
+    and column_name = 'id';
+
+  select data_type into v_reports_menfes_id_type
+  from information_schema.columns
+  where table_schema = 'public'
+    and table_name = 'reports'
+    and column_name = 'menfes_id';
+
+  select data_type into v_senders_hash_type
+  from information_schema.columns
+  where table_schema = 'public'
+    and table_name = 'senders'
+    and column_name = 'sender_hash';
+
+  if v_menfess_id_type is not null and v_menfess_id_type <> 'uuid' then
+    raise exception 'Tabel public.menfess sudah ada dengan id bertipe %, sedangkan skema bot membutuhkan uuid. Bila belum ada data penting, jalankan supabase/reset-fresh-install.sql lalu jalankan schema.sql lagi.', v_menfess_id_type;
+  end if;
+
+  if v_reports_menfes_id_type is not null and v_reports_menfes_id_type <> 'uuid' then
+    raise exception 'Tabel public.reports sudah ada dengan menfes_id bertipe %, sedangkan skema bot membutuhkan uuid. Bila belum ada data penting, jalankan supabase/reset-fresh-install.sql lalu jalankan schema.sql lagi.', v_reports_menfes_id_type;
+  end if;
+
+  if v_senders_hash_type is not null and v_senders_hash_type <> 'text' then
+    raise exception 'Tabel public.senders sudah ada dengan sender_hash bertipe %, sedangkan skema bot membutuhkan text. Bila belum ada data penting, jalankan supabase/reset-fresh-install.sql lalu jalankan schema.sql lagi.', v_senders_hash_type;
+  end if;
+end;
+$$;
 
 create table if not exists public.senders (
   sender_hash text primary key,
@@ -288,10 +330,10 @@ declare
   v_encrypted_chat_id text;
   v_new_status text;
 begin
-  select m.* into v_row
-  from public.menfess m
-  where m.public_id = p_public_id
-  for update of m;
+  select * into v_row
+  from public.menfess
+  where public_id = p_public_id
+  for update;
 
   if not found then
     return jsonb_build_object('ok', false);
