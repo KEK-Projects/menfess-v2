@@ -1,81 +1,418 @@
--- Tabel utama untuk menyimpan menfess
-CREATE TABLE IF NOT EXISTS menfess (
-  id SERIAL PRIMARY KEY,
-  channel_msg_id BIGINT UNIQUE,
-  sender_enc TEXT NOT NULL,
-  status VARCHAR(15) NOT NULL DEFAULT 'ACTIVE',
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+-- Skema Bot Menfes Telegram
+-- Jalankan seluruh berkas ini di Supabase SQL Editor.
+-- Bot hanya mengakses database dari server Vercel memakai secret/service-role key.
+
+create table if not exists public.senders (
+  sender_hash text primary key,
+  encrypted_chat_id text not null,
+  status text not null default 'active' check (status in ('active', 'banned')),
+  approved_count integer not null default 0 check (approved_count >= 0),
+  first_seen_at timestamptz not null default now(),
+  last_seen_at timestamptz not null default now(),
+  banned_at timestamptz,
+  ban_reason text
 );
 
--- Tabel tiket untuk jalur balasan privat anonim
-CREATE TABLE IF NOT EXISTS tickets (
-  ticket_id VARCHAR(20) PRIMARY KEY,
-  menfess_id INT NOT NULL REFERENCES menfess(id) ON DELETE CASCADE,
-  sender_enc TEXT NOT NULL,
-  replier_enc TEXT NOT NULL,
-  alias_name VARCHAR(35) NOT NULL,
-  is_blocked BOOLEAN NOT NULL DEFAULT FALSE,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  CONSTRAINT uq_tickets_menfess_replier UNIQUE (menfess_id, replier_enc)
+create table if not exists public.menfess (
+  id uuid primary key default gen_random_uuid(),
+  public_id text not null unique,
+  sender_hash text not null references public.senders(sender_hash) on delete restrict,
+  category text not null check (category in ('crush', 'curhat', 'tanya', 'seru', 'info', 'lainnya')),
+  body text not null check (char_length(body) between 1 and 3500),
+  body_hash text not null,
+  duplicate_day date not null,
+  status text not null default 'pending'
+    check (status in ('pending', 'publishing', 'published', 'rejected', 'hidden', 'deleted', 'failed')),
+  telegram_chat_id bigint,
+  telegram_message_id bigint,
+  report_count integer not null default 0 check (report_count >= 0),
+  created_at timestamptz not null default now(),
+  published_at timestamptz,
+  deleted_at timestamptz
 );
 
--- Index untuk mempercepat pencarian tiket berdasarkan menfess dan penanya
-CREATE INDEX IF NOT EXISTS idx_tickets_menfess_replier
-  ON tickets (menfess_id, replier_enc);
+create table if not exists public.reports (
+  menfes_id uuid not null references public.menfess(id) on delete cascade,
+  reporter_hash text not null,
+  created_at timestamptz not null default now(),
+  primary key (menfes_id, reporter_hash)
+);
 
--- RPC Atomik: Ambil tiket eksisting atau buat baru dalam 1 round-trip
--- Aman terhadap double-click, tidak menimpa alias lama, dan aman search_path
-CREATE OR REPLACE FUNCTION get_or_create_ticket(
-  p_ticket_id VARCHAR(20),
-  p_menfess_id INT,
-  p_sender_enc TEXT,
-  p_replier_enc TEXT,
-  p_alias_name VARCHAR(35)
-)
-RETURNS TABLE (
-  ticket_id VARCHAR(20),
-  menfess_id INT,
-  sender_enc TEXT,
-  replier_enc TEXT,
-  alias_name VARCHAR(35),
-  is_blocked BOOLEAN,
-  created_at TIMESTAMPTZ
-)
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = public
-AS $$
-BEGIN
-  INSERT INTO tickets (
-    ticket_id,
-    menfess_id,
-    sender_enc,
-    replier_enc,
-    alias_name,
-    is_blocked
-  )
-  VALUES (
-    p_ticket_id,
-    p_menfess_id,
-    p_sender_enc,
-    p_replier_enc,
-    p_alias_name,
-    FALSE
-  )
-  ON CONFLICT (menfess_id, replier_enc) DO NOTHING;
+create index if not exists menfess_sender_created_idx
+  on public.menfess (sender_hash, created_at desc);
+create index if not exists menfess_status_created_idx
+  on public.menfess (status, created_at asc);
+create index if not exists menfess_telegram_message_idx
+  on public.menfess (telegram_chat_id, telegram_message_id)
+  where telegram_message_id is not null;
+create unique index if not exists menfess_duplicate_day_idx
+  on public.menfess (body_hash, duplicate_day)
+  where status in ('pending', 'publishing', 'published', 'hidden');
 
-  RETURN QUERY
-  SELECT
-    t.ticket_id,
-    t.menfess_id,
-    t.sender_enc,
-    t.replier_enc,
-    t.alias_name,
-    t.is_blocked,
-    t.created_at
-  FROM tickets t
-  WHERE t.menfess_id = p_menfess_id
-    AND t.replier_enc = p_replier_enc
-  LIMIT 1;
-END;
+alter table public.senders enable row level security;
+alter table public.menfess enable row level security;
+alter table public.reports enable row level security;
+
+revoke all on table public.senders from anon, authenticated;
+revoke all on table public.menfess from anon, authenticated;
+revoke all on table public.reports from anon, authenticated;
+grant select, insert, update, delete on table public.senders to service_role;
+grant select, insert, update, delete on table public.menfess to service_role;
+grant select, insert, update, delete on table public.reports to service_role;
+
+create or replace function public.create_menfes(
+  p_public_id text,
+  p_sender_hash text,
+  p_encrypted_chat_id text,
+  p_category text,
+  p_body text,
+  p_body_hash text,
+  p_moderation_mode text,
+  p_trusted_after_approved integer
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_sender public.senders%rowtype;
+  v_decision text;
+  v_status text;
+begin
+  insert into public.senders (sender_hash, encrypted_chat_id)
+  values (p_sender_hash, p_encrypted_chat_id)
+  on conflict (sender_hash) do update
+    set encrypted_chat_id = excluded.encrypted_chat_id,
+        last_seen_at = now();
+
+  select * into v_sender
+  from public.senders
+  where sender_hash = p_sender_hash
+  for update;
+
+  if v_sender.status = 'banned' then
+    return jsonb_build_object('decision', 'banned');
+  end if;
+
+  if p_moderation_mode = 'approval'
+     or (p_moderation_mode = 'trusted' and v_sender.approved_count < p_trusted_after_approved) then
+    v_decision := 'approval';
+    v_status := 'pending';
+  else
+    v_decision := 'publish';
+    v_status := 'publishing';
+  end if;
+
+  begin
+    insert into public.menfess (
+      public_id,
+      sender_hash,
+      category,
+      body,
+      body_hash,
+      duplicate_day,
+      status
+    ) values (
+      p_public_id,
+      p_sender_hash,
+      p_category,
+      p_body,
+      p_body_hash,
+      (now() at time zone 'Asia/Jakarta')::date,
+      v_status
+    );
+  exception
+    when unique_violation then
+      return jsonb_build_object('decision', 'duplicate');
+  end;
+
+  return jsonb_build_object('decision', v_decision, 'status', v_status);
+end;
 $$;
+
+create or replace function public.mark_menfes_published(
+  p_public_id text,
+  p_telegram_chat_id bigint,
+  p_telegram_message_id bigint
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_sender_hash text;
+begin
+  update public.menfess
+  set status = 'published',
+      telegram_chat_id = p_telegram_chat_id,
+      telegram_message_id = p_telegram_message_id,
+      published_at = coalesce(published_at, now())
+  where public_id = p_public_id
+    and status in ('publishing', 'pending')
+  returning sender_hash into v_sender_hash;
+
+  if v_sender_hash is null then
+    return jsonb_build_object('ok', false);
+  end if;
+
+  update public.senders
+  set approved_count = approved_count + 1,
+      last_seen_at = now()
+  where sender_hash = v_sender_hash;
+
+  return jsonb_build_object('ok', true);
+end;
+$$;
+
+create or replace function public.mark_menfes_failed(p_public_id text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  update public.menfess
+  set status = 'failed'
+  where public_id = p_public_id and status = 'publishing';
+  return jsonb_build_object('ok', found);
+end;
+$$;
+
+create or replace function public.delete_own_menfes(
+  p_public_id text,
+  p_sender_hash text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_row public.menfess%rowtype;
+begin
+  select * into v_row
+  from public.menfess
+  where public_id = p_public_id and sender_hash = p_sender_hash
+  for update;
+
+  if not found then
+    return jsonb_build_object('ok', false);
+  end if;
+
+  if v_row.status in ('published', 'pending', 'publishing') then
+    update public.menfess
+    set status = 'deleted', deleted_at = now()
+    where id = v_row.id;
+  end if;
+
+  return jsonb_build_object(
+    'ok', true,
+    'telegram_chat_id', v_row.telegram_chat_id,
+    'telegram_message_id', v_row.telegram_message_id
+  );
+end;
+$$;
+
+create or replace function public.report_menfes(
+  p_public_id text,
+  p_reporter_hash text,
+  p_hide_threshold integer
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_row public.menfess%rowtype;
+  v_inserted integer;
+  v_should_hide boolean := false;
+begin
+  select * into v_row
+  from public.menfess
+  where public_id = p_public_id
+  for update;
+
+  if not found or v_row.status not in ('published', 'hidden') then
+    return jsonb_build_object('ok', false);
+  end if;
+
+  insert into public.reports (menfes_id, reporter_hash)
+  values (v_row.id, p_reporter_hash)
+  on conflict do nothing;
+  get diagnostics v_inserted = row_count;
+
+  if v_inserted = 0 then
+    return jsonb_build_object(
+      'ok', true,
+      'already_reported', true,
+      'report_count', v_row.report_count,
+      'should_hide', false
+    );
+  end if;
+
+  v_row.report_count := v_row.report_count + 1;
+  if v_row.status = 'published' and v_row.report_count >= p_hide_threshold then
+    v_should_hide := true;
+  end if;
+
+  update public.menfess
+  set report_count = v_row.report_count,
+      status = case when v_should_hide then 'hidden' else status end
+  where id = v_row.id;
+
+  return jsonb_build_object(
+    'ok', true,
+    'already_reported', false,
+    'report_count', v_row.report_count,
+    'should_hide', v_should_hide,
+    'telegram_chat_id', v_row.telegram_chat_id,
+    'telegram_message_id', v_row.telegram_message_id
+  );
+end;
+$$;
+
+create or replace function public.admin_transition_menfes(
+  p_public_id text,
+  p_action text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_row public.menfess%rowtype;
+  v_encrypted_chat_id text;
+  v_new_status text;
+begin
+  select m.* into v_row
+  from public.menfess m
+  where m.public_id = p_public_id
+  for update of m;
+
+  if not found then
+    return jsonb_build_object('ok', false);
+  end if;
+
+  select encrypted_chat_id into v_encrypted_chat_id
+  from public.senders
+  where sender_hash = v_row.sender_hash;
+
+  if p_action = 'approve' and v_row.status = 'pending' then
+    v_new_status := 'publishing';
+  elsif p_action = 'reject' and v_row.status = 'pending' then
+    v_new_status := 'rejected';
+  elsif p_action = 'hide' and v_row.status in ('pending', 'publishing', 'published') then
+    v_new_status := 'hidden';
+  elsif p_action = 'reset' and v_row.status = 'publishing' then
+    v_new_status := 'pending';
+  else
+    return jsonb_build_object('ok', false, 'status', v_row.status);
+  end if;
+
+  update public.menfess set status = v_new_status where id = v_row.id;
+
+  return jsonb_build_object(
+    'ok', true,
+    'status', v_new_status,
+    'category', v_row.category,
+    'body', v_row.body,
+    'sender_hash', v_row.sender_hash,
+    'encrypted_chat_id', v_encrypted_chat_id,
+    'telegram_chat_id', v_row.telegram_chat_id,
+    'telegram_message_id', v_row.telegram_message_id
+  );
+end;
+$$;
+
+create or replace function public.ban_sender_by_public_id(p_public_id text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_row public.menfess%rowtype;
+begin
+  select * into v_row
+  from public.menfess
+  where public_id = p_public_id
+  for update;
+
+  if not found then
+    return jsonb_build_object('ok', false);
+  end if;
+
+  update public.senders
+  set status = 'banned', banned_at = now()
+  where sender_hash = v_row.sender_hash;
+
+  update public.menfess
+  set status = 'hidden'
+  where id = v_row.id and status in ('pending', 'publishing', 'published');
+
+  return jsonb_build_object(
+    'ok', true,
+    'sender_hash', v_row.sender_hash,
+    'telegram_chat_id', v_row.telegram_chat_id,
+    'telegram_message_id', v_row.telegram_message_id
+  );
+end;
+$$;
+
+create or replace function public.unban_sender(p_sender_hash text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  update public.senders
+  set status = 'active', banned_at = null, ban_reason = null
+  where sender_hash = p_sender_hash;
+  return jsonb_build_object('ok', found);
+end;
+$$;
+
+create or replace function public.menfes_stats()
+returns jsonb
+language sql
+security definer
+set search_path = public
+as $$
+  select jsonb_build_object(
+    'today', count(*) filter (
+      where (created_at at time zone 'Asia/Jakarta')::date =
+            (now() at time zone 'Asia/Jakarta')::date
+    ),
+    'pending', count(*) filter (where status = 'pending'),
+    'published', count(*) filter (where status = 'published'),
+    'reports', (select count(*) from public.reports),
+    'banned', (select count(*) from public.senders where status = 'banned')
+  )
+  from public.menfess;
+$$;
+
+-- Fungsi hanya boleh dipanggil oleh server memakai service role.
+revoke execute on function public.create_menfes(text, text, text, text, text, text, text, integer) from public, anon, authenticated;
+revoke execute on function public.mark_menfes_published(text, bigint, bigint) from public, anon, authenticated;
+revoke execute on function public.mark_menfes_failed(text) from public, anon, authenticated;
+revoke execute on function public.delete_own_menfes(text, text) from public, anon, authenticated;
+revoke execute on function public.report_menfes(text, text, integer) from public, anon, authenticated;
+revoke execute on function public.admin_transition_menfes(text, text) from public, anon, authenticated;
+revoke execute on function public.ban_sender_by_public_id(text) from public, anon, authenticated;
+revoke execute on function public.unban_sender(text) from public, anon, authenticated;
+revoke execute on function public.menfes_stats() from public, anon, authenticated;
+
+grant execute on function public.create_menfes(text, text, text, text, text, text, text, integer) to service_role;
+grant execute on function public.mark_menfes_published(text, bigint, bigint) to service_role;
+grant execute on function public.mark_menfes_failed(text) to service_role;
+grant execute on function public.delete_own_menfes(text, text) to service_role;
+grant execute on function public.report_menfes(text, text, integer) to service_role;
+grant execute on function public.admin_transition_menfes(text, text) to service_role;
+grant execute on function public.ban_sender_by_public_id(text) to service_role;
+grant execute on function public.unban_sender(text) to service_role;
+grant execute on function public.menfes_stats() to service_role;
