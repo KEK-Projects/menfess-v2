@@ -2,11 +2,11 @@ import { handleUpdate } from '../src/bot.js';
 import { getConfig } from '../src/config.js';
 import { safeEqual } from '../src/crypto.js';
 
-export default async function handler(request) {
-  if (request.method !== 'POST') {
-    return Response.json({ ok: false, error: 'method_not_allowed' }, { status: 405 });
-  }
+export function GET() {
+  return Response.json({ ok: false, error: 'method_not_allowed' }, { status: 405 });
+}
 
+export async function POST(request) {
   let config;
   try {
     config = getConfig();
